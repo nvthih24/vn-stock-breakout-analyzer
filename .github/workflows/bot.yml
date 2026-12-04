@@ -37,7 +37,7 @@ jobs:
       - name: Fetch Market Data
         run: PYTHONPATH=.:src python src/fetch_vn30.py
 
-      - name: Scan & Send Telegram
+      - name: Scan & Send Telegram  
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
