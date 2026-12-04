@@ -1,6 +1,7 @@
+import csv
+import math
 import os
 from datetime import datetime
-import pandas as pd
 import requests
 
 
@@ -57,6 +58,31 @@ def _calc_trade_levels(
     return _format_price(target_val), f"1:{rr_val:.2f}"
 
 
+def _load_ohlcv_rows(file_path: str) -> list[dict]:
+    """Đọc file CSV bằng thư viện chuẩn csv, sắp xếp theo thời gian tăng dần."""
+    rows = []
+    with open(file_path, mode="r", encoding="utf-8-sig", newline="") as f:
+        reader = csv.DictReader(f)
+        for r in reader:
+            t_val = (r.get("time") or "").strip()
+            if not t_val:
+                continue
+            try:
+                rows.append({
+                    "time": t_val,
+                    "open": float(r["open"]),
+                    "high": float(r["high"]),
+                    "low": float(r["low"]),
+                    "close": float(r["close"]),
+                    "volume": float(r["volume"]),
+                })
+            except (ValueError, KeyError, TypeError):
+                continue
+
+    rows.sort(key=lambda x: x["time"])
+    return rows
+
+
 def scan_market(
     data_dir: str = "data",
     rvol_min: float = 2.0,
@@ -80,27 +106,31 @@ def scan_market(
         file_path = os.path.join(data_dir, file_name)
 
         try:
-            df = pd.read_csv(file_path)
-            df = df.sort_values("time").reset_index(drop=True)
-            if len(df) < 21:
+            rows = _load_ohlcv_rows(file_path)
+            if len(rows) < 21:
                 continue
 
-            df["pct_change"] = df["close"].pct_change() * 100
-            df["vol_ma20"] = df["volume"].rolling(20).mean()
-            df["rvol"] = df["volume"] / df["vol_ma20"]
-
-            last_row = df.iloc[-1]
-            latest_dates.append(str(last_row["time"])[:10])
-
-            rvol = float(last_row["rvol"])
-            pct = float(last_row["pct_change"])
-            close_val = float(last_row["close"])
-            high_val = float(last_row["high"])
-            low_val = float(last_row["low"])
-            vol_val = int(last_row["volume"])
-
-            if pd.isna(rvol) or pd.isna(pct):
+            last_row = rows[-1]
+            prev_row = rows[-2]
+            if prev_row["close"] == 0:
                 continue
+
+            recent_20_vols = [r["volume"] for r in rows[-20:]]
+            vol_ma20 = sum(recent_20_vols) / 20.0
+            if vol_ma20 <= 0:
+                continue
+
+            rvol = last_row["volume"] / vol_ma20
+            pct = ((last_row["close"] - prev_row["close"]) / prev_row["close"]) * 100.0
+            close_val = last_row["close"]
+            high_val = last_row["high"]
+            low_val = last_row["low"]
+            vol_val = int(round(last_row["volume"]))
+
+            if math.isnan(rvol) or math.isnan(pct):
+                continue
+
+            latest_dates.append(last_row["time"][:10])
 
             watchlist_rows.append({
                 "symbol": symbol,
