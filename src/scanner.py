@@ -43,6 +43,13 @@ def _format_pct(pct: float) -> str:
     sign = "+" if pct > 0 else ""
     return f"{sign}{pct:.2f}%"
 
+def _format_close_pos(close_pos: float, warn_low: bool = False) -> str:
+    """Hiển thị vị trí đóng nến (0→1) và gắn cảnh báo khi đóng sát đáy ngày."""
+    text = f"<code>{close_pos:.2f}</code>"
+    if warn_low and close_pos < 0.30:
+        return f"{text} ⚠️ <i>(bán ngược)</i>"
+    return text
+
 
 def _to_vnd_price(price_val: float) -> float:
     """Chuẩn hóa đơn vị giá về VNĐ (trường hợp CSV lưu theo nghìn đồng như 70.30)."""
@@ -136,7 +143,7 @@ def _check_core_filters(
 
     # 2. Vị trí đóng cửa trong nến (Close Position)
     if candle_range <= 0 or close_pos < close_pos_min:
-        reasons.append(f"ClosePos {close_pos:.2f} < {close_pos_min:.2f}")
+        reasons.append(f"Đóng nến {close_pos:.2f} < {close_pos_min:.2f}")
 
     # 4. Chống đu trần / quá nhiệt
     if pct > pct_max:
@@ -259,9 +266,9 @@ def scan_market(
                 )
                 ma50_text = _format_price(ma50) if ma50 is not None else "N/A"
                 signals.append(
-                    f"🟢 <b>{symbol}</b> — Giá: <code>{_format_price(close_val)}</code> (<b>{_format_pct(pct)}</b>)\n"
+                    f"🟢 <b>{symbol}</b> — <code>{_format_price(close_val)}</code> (<b>{_format_pct(pct)}</b>)\n"
                     f"• Vol: <code>{vol_val:,}</code> (<b>RVol: {rvol:.2f}x</b>) | GTGD: <code>{metrics['trading_value_vnd'] / 1e9:,.1f} tỷ</code>\n"
-                    f"• ClosePos: <code>{metrics['close_pos']:.2f}</code> | MA20: <code>{_format_price(ma20)}</code> (<code>{_format_pct(metrics['ext_ma20_pct'])}</code>) | MA50: <code>{ma50_text}</code>\n"
+                    f"• Đóng nến: <code>{metrics['close_pos']:.2f}</code> | MA20: <code>{_format_price(ma20)}</code> (<code>{_format_pct(metrics['ext_ma20_pct'])}</code>) | MA50: <code>{ma50_text}</code>\n"
                     f"• Mục tiêu: <code>{target_str}</code> | Cắt lỗ: <code>{_format_price(low_val)}</code> | R:R: <code>{rr_str}</code>"
                 )
             elif rvol >= rvol_min and pct >= pct_min:
@@ -290,48 +297,53 @@ def scan_market(
         reverse=True,
     )[:3]
 
-    filter_summary = (
-        f"<code>RVol ≥ {rvol_min:.1f}x</code> | "
-        f"<code>+{pct_min:.1f}% → +{pct_max:.1f}%</code> | "
-        f"<code>GTGD ≥ {min_trading_value / 1e9:.0f} tỷ</code>\n"
-        f"<code>ClosePos ≥ {close_pos_min:.2f}</code> | "
-        f"<code>Giá &gt; MA20 ≥ MA50</code>"
-    )
+    filter_summary = [
+        f"RVol≥{rvol_min:g}x",
+        f"+{pct_min:g}→{pct_max:g}%",
+        f"≥{min_trading_value / 1e9:g} tỷ",
+        f"Nến≥{close_pos_min:g}",
+        "Giá&gt;MA20≥MA50",
+    ]
     if max_ext_ma20_pct is not None:
-        filter_summary += f" | <code>Cách MA20 ≤ +{max_ext_ma20_pct:.0f}%</code>"
-
+        filter_summary.append(f"Cách MA20≤{max_ext_ma20_pct:g}%")
+    footer = (
+        f"<i>Bộ lọc: {' • '.join(filter_summary)}</i>\n"
+        f"<i>Đóng nến 0→1 (gần 1 = đóng sát đỉnh ngày).</i>"
+    )
     if signals:
         body = "\n\n".join(signals)
         msg = (
             f"🚀 <b>VN30 BREAKOUT SIGNAL</b> | <i>{session_date}</i>\n"
-            f"Bộ lọc: {filter_summary}\n"
             f"Kết quả: <b>{len(signals)}</b> mã đạt chuẩn\n\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
             f"{body}\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"{footer}\n"
             f"<i>Mục tiêu tính theo {target_mult:.1f}x biên độ nến. Chỉ mang tính tham khảo.</i>"
         )
     else:
         watchlist_blocks = []
         if top_inflow:
             inflow_lines = "\n".join(
-                f"{idx}. <b>{row['symbol']}</b> — RVol: <code>{row['rvol']:.2f}x</code> | Giá: <code>{_format_price(row['close'])}</code> (<code>{_format_pct(row['pct'])}</code>) | CP: <code>{row['close_pos']:.2f}</code>"
+                f"{idx}. <b>{row['symbol']}</b> — <code>{_format_price(row['close'])}</code> (<code>{_format_pct(row['pct'])}</code>)\n"
+                f"   • RVol: <code>{row['rvol']:.2f}x</code> | Đóng nến: {_format_close_pos(row['close_pos'], warn_low=True)}"
                 for idx, row in enumerate(top_inflow, 1)
             )
             watchlist_blocks.append(f"📌 <b>Top 3 Dòng tiền vào (tăng giá):</b>\n{inflow_lines}")
 
         if top_outflow:
             outflow_lines = "\n".join(
-                f"{idx}. <b>{row['symbol']}</b> — RVol: <code>{row['rvol']:.2f}x</code> | Giá: <code>{_format_price(row['close'])}</code> (<code>{_format_pct(row['pct'])}</code>)"
+                f"{idx}. <b>{row['symbol']}</b> — <code>{_format_price(row['close'])}</code> (<code>{_format_pct(row['pct'])}</code>)\n"
+                f"   • RVol: <code>{row['rvol']:.2f}x</code> | Đóng nến: {_format_close_pos(row['close_pos'])}"
                 for idx, row in enumerate(top_outflow, 1)
             )
             watchlist_blocks.append(f"⚠️ <b>Cảnh báo bị xả mạnh (RVol ≥ {outflow_rvol_min:.1f}x):</b>\n{outflow_lines}")
 
         watchlist_text = ("\n\n" + "\n\n".join(watchlist_blocks)) if watchlist_blocks else ""
         msg = (
-            f"💤 <b>VN30 — KHÔNG CÓ TÍN HIỆU BREAKOUT</b> | <i>{session_date}</i>\n"
-            f"Bộ lọc: {filter_summary}"
-            f"{watchlist_text}"
+            f"💤 <b>VN30 — KHÔNG CÓ TÍN HIỆU BREAKOUT</b> | <i>{session_date}</i>"
+            f"{watchlist_text}\n\n"
+            f"{footer}"
         )
 
     print(msg)
