@@ -44,6 +44,11 @@ def _format_pct(pct: float) -> str:
     return f"{sign}{pct:.2f}%"
 
 
+def _to_vnd_price(price_val: float) -> float:
+    """Chuẩn hóa đơn vị giá về VNĐ (trường hợp CSV lưu theo nghìn đồng như 70.30)."""
+    return price_val if abs(price_val) >= 500 else price_val * 1000.0
+
+
 def _calc_trade_levels(
     close_val: float, high_val: float, low_val: float, target_mult: float = 2.0
 ) -> tuple[str, str]:
@@ -83,11 +88,92 @@ def _load_ohlcv_rows(file_path: str) -> list[dict]:
     return rows
 
 
+def _calc_sma(values: list[float], period: int) -> float | None:
+    """Tính trung bình động giản đơn (SMA) nếu đủ số phiên."""
+    if len(values) < period:
+        return None
+    return sum(values[-period:]) / float(period)
+
+
+def _check_core_filters(
+    close_val: float,
+    high_val: float,
+    low_val: float,
+    vol_val: float,
+    vol_ma20: float,
+    pct: float,
+    ma20: float,
+    ma50: float | None,
+    rvol: float,
+    rvol_min: float,
+    pct_min: float,
+    pct_max: float,
+    min_trading_value: float,
+    close_pos_min: float,
+    max_ext_ma20_pct: float | None,
+) -> tuple[bool, list[str], dict]:
+    """Kiểm tra bộ lọc đột biến cơ bản + 5 lớp lọc cốt lõi."""
+    reasons = []
+
+    trading_value_vnd = _to_vnd_price(close_val) * vol_val
+    candle_range = high_val - low_val
+    close_pos = (close_val - low_val) / candle_range if candle_range > 0 else 0.0
+    ext_ma20_pct = ((close_val - ma20) / ma20) * 100.0 if ma20 > 0 else 0.0
+
+    # Điều kiện gốc
+    if rvol < rvol_min:
+        reasons.append(f"RVol {rvol:.2f}x < {rvol_min:.1f}x")
+    if pct < pct_min:
+        reasons.append(f"Tăng {pct:.2f}% < {pct_min:.1f}%")
+
+    # 1. Thanh khoản tối thiểu
+    if vol_val < vol_ma20:
+        reasons.append(f"Vol {int(round(vol_val)):,} < VolMA20 {int(round(vol_ma20)):,}")
+    if trading_value_vnd < min_trading_value:
+        reasons.append(
+            f"GTGD {trading_value_vnd / 1e9:.1f} tỷ < {min_trading_value / 1e9:.0f} tỷ"
+        )
+
+    # 2. Vị trí đóng cửa trong nến (Close Position)
+    if candle_range <= 0 or close_pos < close_pos_min:
+        reasons.append(f"ClosePos {close_pos:.2f} < {close_pos_min:.2f}")
+
+    # 4. Chống đu trần / quá nhiệt
+    if pct > pct_max:
+        reasons.append(f"Tăng {pct:.2f}% > {pct_max:.1f}% (sát trần/quá nhiệt)")
+    if max_ext_ma20_pct is not None and ext_ma20_pct > max_ext_ma20_pct:
+        reasons.append(
+            f"Giãn MA20 +{ext_ma20_pct:.2f}% > +{max_ext_ma20_pct:.1f}%"
+        )
+
+    # 5. Xác nhận xu hướng nền
+    if close_val <= ma20:
+        reasons.append(
+            f"Giá {_format_price(close_val)} <= MA20 {_format_price(ma20)}"
+        )
+    if ma50 is not None and ma20 < ma50:
+        reasons.append(
+            f"MA20 {_format_price(ma20)} < MA50 {_format_price(ma50)}"
+        )
+
+    metrics = {
+        "trading_value_vnd": trading_value_vnd,
+        "close_pos": close_pos,
+        "ext_ma20_pct": ext_ma20_pct,
+    }
+    return len(reasons) == 0, reasons, metrics
+
+
 def scan_market(
     data_dir: str = "data",
     rvol_min: float = 2.0,
     pct_min: float = 2.0,
+    pct_max: float = 6.5,
+    min_trading_value: float = 50_000_000_000.0,
+    close_pos_min: float = 0.65,
+    max_ext_ma20_pct: float | None = 12.0,
     target_mult: float = 2.0,
+    outflow_rvol_min: float = 1.5,
 ):
     print("=== 🔎 BỘ QUÉT TÍN HIỆU DÒNG TIỀN ĐỘT BIẾN (VN30) ===")
     signals = []
@@ -115,9 +201,13 @@ def scan_market(
             if prev_row["close"] == 0:
                 continue
 
-            recent_20_vols = [r["volume"] for r in rows[-20:]]
-            vol_ma20 = sum(recent_20_vols) / 20.0
-            if vol_ma20 <= 0:
+            closes = [r["close"] for r in rows]
+            volumes = [r["volume"] for r in rows]
+
+            vol_ma20 = _calc_sma(volumes, 20)
+            ma20 = _calc_sma(closes, 20)
+            ma50 = _calc_sma(closes, 50)
+            if vol_ma20 is None or vol_ma20 <= 0 or ma20 is None or ma20 <= 0:
                 continue
 
             rvol = last_row["volume"] / vol_ma20
@@ -132,56 +222,116 @@ def scan_market(
 
             latest_dates.append(last_row["time"][:10])
 
+            passed, reject_reasons, metrics = _check_core_filters(
+                close_val=close_val,
+                high_val=high_val,
+                low_val=low_val,
+                vol_val=float(vol_val),
+                vol_ma20=vol_ma20,
+                pct=pct,
+                ma20=ma20,
+                ma50=ma50,
+                rvol=rvol,
+                rvol_min=rvol_min,
+                pct_min=pct_min,
+                pct_max=pct_max,
+                min_trading_value=min_trading_value,
+                close_pos_min=close_pos_min,
+                max_ext_ma20_pct=max_ext_ma20_pct,
+            )
+
             watchlist_rows.append({
                 "symbol": symbol,
                 "close": close_val,
                 "pct": pct,
                 "rvol": rvol,
                 "volume": vol_val,
+                "trading_value_ty": metrics["trading_value_vnd"] / 1e9,
+                "close_pos": metrics["close_pos"],
             })
 
-            if rvol >= rvol_min and pct >= pct_min:
+            if passed:
                 target_str, rr_str = _calc_trade_levels(
                     close_val=close_val,
                     high_val=high_val,
                     low_val=low_val,
                     target_mult=target_mult,
                 )
+                ma50_text = _format_price(ma50) if ma50 is not None else "N/A"
                 signals.append(
                     f"🟢 <b>{symbol}</b> — Giá: <code>{_format_price(close_val)}</code> (<b>{_format_pct(pct)}</b>)\n"
-                    f"• Vol: <code>{vol_val:,}</code> (<b>RVol: {rvol:.2f}x</b>)\n"
+                    f"• Vol: <code>{vol_val:,}</code> (<b>RVol: {rvol:.2f}x</b>) | GTGD: <code>{metrics['trading_value_vnd'] / 1e9:,.1f} tỷ</code>\n"
+                    f"• ClosePos: <code>{metrics['close_pos']:.2f}</code> | MA20: <code>{_format_price(ma20)}</code> (<code>{_format_pct(metrics['ext_ma20_pct'])}</code>) | MA50: <code>{ma50_text}</code>\n"
                     f"• Mục tiêu: <code>{target_str}</code> | Cắt lỗ: <code>{_format_price(low_val)}</code> | R:R: <code>{rr_str}</code>"
+                )
+            elif rvol >= rvol_min and pct >= pct_min:
+                print(
+                    f"[LOẠI] {symbol} (RVol {rvol:.2f}x, {_format_pct(pct)}): "
+                    f"{' | '.join(reject_reasons)}"
                 )
         except Exception as e:
             print(f"[!] Lỗi xử lý {symbol}: {e}")
 
     session_date = max(latest_dates) if latest_dates else datetime.now().strftime("%Y-%m-%d")
 
+    # 3. Lọc hướng Watchlist: tách riêng Dòng tiền vào (pct > 0) vs Bị xả mạnh (pct < 0)
+    top_inflow = sorted(
+        [row for row in watchlist_rows if row["pct"] > 0],
+        key=lambda x: x["rvol"],
+        reverse=True,
+    )[:3]
+    top_outflow = sorted(
+        [
+            row
+            for row in watchlist_rows
+            if row["pct"] < 0 and row["rvol"] >= outflow_rvol_min
+        ],
+        key=lambda x: x["rvol"],
+        reverse=True,
+    )[:3]
+
+    filter_summary = (
+        f"<code>RVol ≥ {rvol_min:.1f}x</code> | "
+        f"<code>+{pct_min:.1f}% → +{pct_max:.1f}%</code> | "
+        f"<code>GTGD ≥ {min_trading_value / 1e9:.0f} tỷ</code>\n"
+        f"<code>ClosePos ≥ {close_pos_min:.2f}</code> | "
+        f"<code>Giá &gt; MA20 ≥ MA50</code>"
+    )
+    if max_ext_ma20_pct is not None:
+        filter_summary += f" | <code>Cách MA20 ≤ +{max_ext_ma20_pct:.0f}%</code>"
+
     if signals:
         body = "\n\n".join(signals)
         msg = (
             f"🚀 <b>VN30 BREAKOUT SIGNAL</b> | <i>{session_date}</i>\n"
-            f"Điều kiện: <code>RVol ≥ {rvol_min:.1f}x</code> &amp; <code>Tăng ≥ +{pct_min:.1f}%</code> (<b>{len(signals)}</b> mã)\n\n"
+            f"Bộ lọc: {filter_summary}\n"
+            f"Kết quả: <b>{len(signals)}</b> mã đạt chuẩn\n\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
             f"{body}\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
             f"<i>Mục tiêu tính theo {target_mult:.1f}x biên độ nến. Chỉ mang tính tham khảo.</i>"
         )
     else:
-        top3 = sorted(watchlist_rows, key=lambda x: x["rvol"], reverse=True)[:3]
-        if top3:
-            top_lines = "\n".join(
-                f"{idx}. <b>{row['symbol']}</b> — RVol: <code>{row['rvol']:.2f}x</code> | Giá: <code>{_format_price(row['close'])}</code> (<code>{_format_pct(row['pct'])}</code>)"
-                for idx, row in enumerate(top3, 1)
+        watchlist_blocks = []
+        if top_inflow:
+            inflow_lines = "\n".join(
+                f"{idx}. <b>{row['symbol']}</b> — RVol: <code>{row['rvol']:.2f}x</code> | Giá: <code>{_format_price(row['close'])}</code> (<code>{_format_pct(row['pct'])}</code>) | CP: <code>{row['close_pos']:.2f}</code>"
+                for idx, row in enumerate(top_inflow, 1)
             )
-            watchlist_block = f"\n\n📌 <b>Top 3 RVol cao nhất phiên để theo dõi:</b>\n{top_lines}"
-        else:
-            watchlist_block = ""
+            watchlist_blocks.append(f"📌 <b>Top 3 Dòng tiền vào (tăng giá):</b>\n{inflow_lines}")
 
+        if top_outflow:
+            outflow_lines = "\n".join(
+                f"{idx}. <b>{row['symbol']}</b> — RVol: <code>{row['rvol']:.2f}x</code> | Giá: <code>{_format_price(row['close'])}</code> (<code>{_format_pct(row['pct'])}</code>)"
+                for idx, row in enumerate(top_outflow, 1)
+            )
+            watchlist_blocks.append(f"⚠️ <b>Cảnh báo bị xả mạnh (RVol ≥ {outflow_rvol_min:.1f}x):</b>\n{outflow_lines}")
+
+        watchlist_text = ("\n\n" + "\n\n".join(watchlist_blocks)) if watchlist_blocks else ""
         msg = (
             f"💤 <b>VN30 — KHÔNG CÓ TÍN HIỆU BREAKOUT</b> | <i>{session_date}</i>\n"
-            f"Điều kiện: <code>RVol ≥ {rvol_min:.1f}x</code> &amp; <code>Tăng ≥ +{pct_min:.1f}%</code>"
-            f"{watchlist_block}"
+            f"Bộ lọc: {filter_summary}"
+            f"{watchlist_text}"
         )
 
     print(msg)
