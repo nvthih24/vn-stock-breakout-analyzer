@@ -27,14 +27,14 @@ VN_TZ = timezone(timedelta(hours=7))
 
 def _to_end_stamp(end_date: str | None = None) -> int:
     if end_date is None:
-        dt = datetime.now().replace(hour=23, minute=59, second=59)
+        dt = datetime.now(VN_TZ).replace(hour=23, minute=59, second=59)
     else:
-        dt = datetime.strptime(end_date, "%Y-%m-%d").replace(hour=23, minute=59, second=59)
+        dt = datetime.strptime(end_date, "%Y-%m-%d").replace(hour=23, minute=59, second=59, tzinfo=VN_TZ)
     return int(dt.timestamp())
 
 
 def get_expected_session_date(now_dt: datetime | None = None) -> str:
-    dt = now_dt or datetime.now()
+    dt = now_dt or datetime.now(VN_TZ)
     d = dt.date()
 
     if d.weekday() == 5:
