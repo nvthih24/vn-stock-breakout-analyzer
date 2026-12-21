@@ -2,7 +2,10 @@ import csv
 import math
 import os
 from datetime import datetime
+from unittest import signals
 import requests
+
+from fetch_vn30 import VN_TZ
 
 
 def send_telegram_message(message: str):
@@ -279,7 +282,7 @@ def scan_market(
         except Exception as e:
             print(f"[!] Lỗi xử lý {symbol}: {e}")
 
-    session_date = max(latest_dates) if latest_dates else datetime.now().strftime("%Y-%m-%d")
+    session_date = max(latest_dates) if latest_dates else datetime.now(VN_TZ).strftime("%Y-%m-%d")
 
     # 3. Lọc hướng Watchlist: tách riêng Dòng tiền vào (pct > 0) vs Bị xả mạnh (pct < 0)
     top_inflow = sorted(
@@ -297,18 +300,14 @@ def scan_market(
         reverse=True,
     )[:3]
 
-    filter_summary = [
-        f"RVol≥{rvol_min:g}x",
-        f"+{pct_min:g}→{pct_max:g}%",
-        f"≥{min_trading_value / 1e9:g} tỷ",
-        f"Nến≥{close_pos_min:g}",
-        "Giá&gt;MA20≥MA50",
-    ]
+    line1 = f"RVol≥{rvol_min:g}x • +{pct_min:g}→{pct_max:g}% • GTGD≥{min_trading_value / 1e9:g} tỷ"
+    line2_parts = [f"Đóng nến≥{close_pos_min:g}", "Giá&gt;MA20≥MA50"]
     if max_ext_ma20_pct is not None:
-        filter_summary.append(f"Cách MA20≤{max_ext_ma20_pct:g}%")
+        line2_parts.append(f"Cách MA20≤{max_ext_ma20_pct:g}%")
     footer = (
-        f"<i>Bộ lọc: {' • '.join(filter_summary)}</i>\n"
-        f"<i>Đóng nến 0→1 (gần 1 = đóng sát đỉnh ngày).</i>"
+        f"<i>Bộ lọc: {line1}\n"
+        f"{' • '.join(line2_parts)}\n"
+        f"Đóng nến 0→1 (gần 1 = đóng sát đỉnh ngày).</i>"
     )
     if signals:
         body = "\n\n".join(signals)
