@@ -60,17 +60,84 @@ def _to_vnd_price(price_val: float) -> float:
 
 
 def _calc_trade_levels(
-    close_val: float, high_val: float, low_val: float, target_mult: float = 2.0
-) -> tuple[str, str]:
-    """Tính giá mục tiêu tham chiếu theo biên độ nến (high - low) và tỷ lệ R:R."""
-    risk = close_val - low_val
-    candle_range = high_val - low_val
-    if risk <= 0 or candle_range <= 0:
-        return "N/A", "N/A"
+    close_val: float,
+    high_val: float,
+    low_val: float,
+    prev_low: float | None = None,
+    t1_mult: float = 1.0,
+    t2_mult: float = 1.5,
+    prev_low_max_gap_pct: float = 2.0,
+    risk_warn_pct: float = 5.0,
+    risk_max_pct: float = 7.0,
+) -> dict:
+    """Tính Stop-Loss, Risk %, T1/T2 và R:R sát thực tế giao dịch HOSE.
 
-    target_val = close_val + target_mult * candle_range
-    rr_val = (target_val - close_val) / risk
-    return _format_price(target_val), f"1:{rr_val:.2f}"
+    Quy tắc:
+    - Mặc định cắt lỗ ở `low`. Nếu `prev_low` thấp hơn `low` nhưng cách `low`
+      không quá `prev_low_max_gap_pct`% thì lấy `prev_low` để tránh quét râu nến.
+    - Risk % = (close - stop_loss) / close * 100.
+      * > risk_max_pct (7%): gắn cờ "skip" (bỏ qua / quá rủi ro).
+      * > risk_warn_pct (5%): gắn cờ "reduce" (hạ tỷ trọng ~50%).
+      * Còn lại: "ok".
+    """
+    candle_range = high_val - low_val
+    stop_loss = low_val
+    stop_source = "low"
+
+    if (
+        prev_low is not None
+        and prev_low < low_val
+        and low_val > 0
+        and ((low_val - prev_low) / low_val) * 100.0 <= prev_low_max_gap_pct
+    ):
+        stop_loss = prev_low
+        stop_source = "prev_low"
+
+    risk = close_val - stop_loss
+    if close_val <= 0 or risk <= 0 or candle_range <= 0:
+        return {
+            "valid": False,
+            "stop_loss": stop_loss,
+            "stop_str": _format_price(stop_loss),
+            "stop_source": stop_source,
+            "risk_pct": None,
+            "risk_status": "invalid",
+            "risk_note": "N/A",
+            "t1_str": "N/A",
+            "t2_str": "N/A",
+            "rr_t1_str": "N/A",
+            "rr_t2_str": "N/A",
+        }
+
+    risk_pct = (risk / close_val) * 100.0
+    if risk_pct > risk_max_pct:
+        risk_status = "skip"
+        risk_note = f"Rủi ro {risk_pct:.2f}% > {risk_max_pct:g}% (nên bỏ qua)"
+    elif risk_pct > risk_warn_pct:
+        risk_status = "reduce"
+        risk_note = f"Rủi ro {risk_pct:.2f}% (hạ tỷ trọng)"
+    else:
+        risk_status = "ok"
+        risk_note = f"Rủi ro {risk_pct:.2f}%"
+
+    t1_val = close_val + t1_mult * candle_range
+    t2_val = close_val + t2_mult * candle_range
+    rr_t1 = (t1_val - close_val) / risk
+    rr_t2 = (t2_val - close_val) / risk
+
+    return {
+        "valid": True,
+        "stop_loss": stop_loss,
+        "stop_str": _format_price(stop_loss),
+        "stop_source": stop_source,
+        "risk_pct": risk_pct,
+        "risk_status": risk_status,
+        "risk_note": risk_note,
+        "t1_str": _format_price(t1_val),
+        "t2_str": _format_price(t2_val),
+        "rr_t1_str": f"1:{rr_t1:.2f}",
+        "rr_t2_str": f"1:{rr_t2:.2f}",
+    }
 
 
 def _load_ohlcv_rows(file_path: str) -> list[dict]:
@@ -261,18 +328,26 @@ def scan_market(
             })
 
             if passed:
-                target_str, rr_str = _calc_trade_levels(
+                levels = _calc_trade_levels(
                     close_val=close_val,
                     high_val=high_val,
                     low_val=low_val,
-                    target_mult=target_mult,
+                    prev_low=prev_row["low"],
+                    t1_mult=1.0,
+                    t2_mult=1.5,
                 )
+                if levels["risk_status"] == "skip":
+                    print(f"[BỎ QUA] {symbol}: {levels['risk_note']}")
+                    continue
+
+                risk_badge = " ⚠️" if levels["risk_status"] == "reduce" else ""
                 ma50_text = _format_price(ma50) if ma50 is not None else "N/A"
                 signals.append(
                     f"🟢 <b>{symbol}</b> — <code>{_format_price(close_val)}</code> (<b>{_format_pct(pct)}</b>)\n"
                     f"• Vol: <code>{vol_val:,}</code> (<b>RVol: {rvol:.2f}x</b>) | GTGD: <code>{metrics['trading_value_vnd'] / 1e9:,.1f} tỷ</code>\n"
                     f"• Đóng nến: <code>{metrics['close_pos']:.2f}</code> | MA20: <code>{_format_price(ma20)}</code> (<code>{_format_pct(metrics['ext_ma20_pct'])}</code>) | MA50: <code>{ma50_text}</code>\n"
-                    f"• Mục tiêu: <code>{target_str}</code> | Cắt lỗ: <code>{_format_price(low_val)}</code> | R:R: <code>{rr_str}</code>"
+                    f"• Cắt lỗ: <code>{levels['stop_str']}</code> ({levels['risk_note']}{risk_badge})\n"
+                    f"• T1: <code>{levels['t1_str']}</code> (<code>{levels['rr_t1_str']}</code>) | T2: <code>{levels['t2_str']}</code> (<code>{levels['rr_t2_str']}</code>)"
                 )
             elif rvol >= rvol_min and pct >= pct_min:
                 print(
