@@ -294,7 +294,11 @@ def scan_market(
         [
             row
             for row in watchlist_rows
-            if row["pct"] < 0 and row["rvol"] >= outflow_rvol_min
+            if row["rvol"] >= outflow_rvol_min
+            and (
+                (row["pct"] <= -1.5 and row["close_pos"] <= 0.40)
+                or (row["rvol"] >= 2.0 and row["pct"] < 0 and row["close_pos"] <= 0.25)
+            )
         ],
         key=lambda x: x["rvol"],
         reverse=True,
@@ -323,7 +327,7 @@ def scan_market(
     else:
         watchlist_blocks = []
         if top_inflow:
-            inflow_lines = "\n".join(
+            inflow_lines = "\n\n".join(
                 f"{idx}. <b>{row['symbol']}</b> — <code>{_format_price(row['close'])}</code> (<code>{_format_pct(row['pct'])}</code>)\n"
                 f"   • RVol: <code>{row['rvol']:.2f}x</code> | Đóng nến: {_format_close_pos(row['close_pos'], warn_low=True)}"
                 for idx, row in enumerate(top_inflow, 1)
@@ -331,7 +335,7 @@ def scan_market(
             watchlist_blocks.append(f"📌 <b>Top 3 Dòng tiền vào (tăng giá):</b>\n{inflow_lines}")
 
         if top_outflow:
-            outflow_lines = "\n".join(
+            outflow_lines = "\n\n".join(
                 f"{idx}. <b>{row['symbol']}</b> — <code>{_format_price(row['close'])}</code> (<code>{_format_pct(row['pct'])}</code>)\n"
                 f"   • RVol: <code>{row['rvol']:.2f}x</code> | Đóng nến: {_format_close_pos(row['close_pos'])}"
                 for idx, row in enumerate(top_outflow, 1)
