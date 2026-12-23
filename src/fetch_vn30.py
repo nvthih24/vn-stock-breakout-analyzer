@@ -81,6 +81,8 @@ def fetch_history(symbol: str, end_date: str | None = None, count_back: int = 75
     }
 
     resp = requests.post(VCI_CHART_URL, json=payload, headers=VCI_HEADERS, timeout=20)
+    if not resp.ok:
+        print(f"\n[DEBUG {symbol}] HTTP {resp.status_code} | payload={payload}\nresp={resp.text[:500]}")
     resp.raise_for_status()
     raw = resp.json()
 
